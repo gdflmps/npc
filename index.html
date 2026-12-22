@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Противники</title>
+<style>
+:root{color-scheme:dark}
+body{font:16px/1.4 system-ui,sans-serif;background:#111;color:#ddd;max-width:700px;margin:auto;padding:8px}
+input,textarea,select,button{font:inherit;color:inherit;background:#222;border:1px solid #444;border-radius:4px;padding:8px;box-sizing:border-box}
+label{display:block;margin-top:10px}
+label>input,label>textarea,label>select{width:100%}
+details{border:1px solid #333;border-radius:4px;padding:6px 8px;margin:6px 0}
+summary{cursor:pointer;padding:4px 0}
+p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+table{border-collapse:collapse;width:100%}
+td{border:1px solid #333;padding:4px}
+td input{width:100%}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="row"><button id="login" hidden>Войти через Google</button><button id="addFolder" hidden>Новая папка</button><span id="status">Загрузка… (при первом запуске нужен интернет)</span></div>
+<main id="list"></main>
+<form id="edit" hidden></form>
+<script src="config.js"></script>
+<script type="module">
+const V="https://www.gstatic.com/firebasejs/10.14.1/";
+const {initializeApp}=await import(V+"firebase-app.js");
+const A=await import(V+"firebase-auth.js");
+const F=await import(V+"firebase-firestore.js");
+const app=initializeApp(firebaseConfig),auth=A.getAuth(app);
+const db=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})});
+const $=id=>document.getElementById(id),open=new Set();
+let uid,folders=[],sheets=[],stop=[];
+
+const h=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
+const btn=(text,onclick)=>h("button",{type:"button",textContent:text,onclick});
+const row=(...k)=>h("div",{className:"row"},...k);
+const col=name=>F.collection(db,"users",uid,name);
+const ref=(name,id)=>F.doc(db,"users",uid,name,id);
+const fail=e=>$("status").textContent="Ошибка: "+e.message;
+// без await: офлайн запись попадает в кэш и уходит на сервер позже
+const patch=(s,data)=>F.updateDoc(ref("sheets",s.id),data).catch(fail);
+
+function fold(id,title,...kids){
+ const d=h("details",{open:open.has(id)},h("summary",{textContent:title}),...kids);
+ d.ontoggle=()=>d.open?open.add(id):open.delete(id);
+ return d;
+}
+function counter(s,key,label){
+ const max=s[key+"Max"];
+ const set=v=>patch(s,{[key]:Math.max(0,Math.min(max,v))});
+ return row(label,btn("−",()=>set(s[key]-1)),btn(`${s[key]} / ${max}`,()=>{
+  const d=Number(prompt("Изменить на (например -4 или 3)"));if(d)set(s[key]+d)}),btn("+",()=>set(s[key]+1)));
+}
+const text=(label,v)=>v?h("p",{},h("b",{textContent:label+": "}),v):"";
+function card(s){
+ return fold(s.id,`${s.name}  ·  HP ${s.hp}/${s.hpMax}`,
+  h("p",{textContent:s.desc}),counter(s,"hp","HP"),counter(s,"stress","Стресс"),
+  text("Сложность",s.diff),text("Пороги",s.thr),text("Атака",s.attack),
+  h("table",{},...s.stats.filter(x=>x.n||x.a||x.b||x.c).map(x=>h("tr",{},...[x.n,x.a,x.b,x.c].map(v=>h("td",{textContent:v}))))),
+  text("Опыты",s.exp),text("Иммунитеты",s.imm),
+  ...s.abilities.map((a,i)=>fold(s.id+":"+i,a.title||"Без названия",h("p",{textContent:a.text}))),
+  row(btn("Редактировать",()=>editor(s,s.folder)),btn("Дублировать",()=>duplicate(s)),
+   btn("Сбросить HP и стресс",()=>patch(s,{hp:s.hpMax,stress:0})),
+   btn("Удалить",()=>confirm(`Удалить «${s.name}»?`)&&F.deleteDoc(ref("sheets",s.id)).catch(fail))));
+}
+function duplicate(s){
+ const base=s.name.replace(/ \d+$/,"");
+ let n=2;while(sheets.some(x=>x.name===`${base} ${n}`))n++;
+ const {id,...data}=s;
+ F.addDoc(col("sheets"),{...data,name:`${base} ${n}`,hp:s.hpMax,stress:0}).catch(fail);
+}
+function render(){
+ const by=(a,b)=>a.name.localeCompare(b.name,"ru",{numeric:true});
+ $("list").replaceChildren(...[...folders].sort(by).map(f=>{
+  const inside=sheets.filter(s=>s.folder===f.id).sort(by);
+  return fold(f.id,`${f.name} (${inside.length})`,
+   row(btn("Добавить противника",()=>editor(null,f.id)),
+    btn("Переименовать",()=>{const n=prompt("Название папки",f.name)?.trim();if(n)F.updateDoc(ref("folders",f.id),{name:n}).catch(fail)}),
+    btn("Удалить папку",()=>{if(inside.length)return alert("Сначала удалите или переместите листы");if(confirm("Удалить папку?"))F.deleteDoc(ref("folders",f.id)).catch(fail)})),
+   ...inside.map(card));
+ }));
+}
+function editor(s,folder){
+ const form=$("edit"),d=s||{};
+ const field=(label,value="",max,tag="input",type="text")=>{
+  const i=h(tag);if(tag==="input")i.type=type;if(max)i.maxLength=max;i.value=value;
+  return [h("label",{},label,i),i];
+ };
+ const f={name:field("Имя",d.name,100),desc:field("Описание",d.desc,200,"textarea"),
+  hpMax:field("HP (максимум)",d.hpMax,0,"input","number"),stressMax:field("Стресс (максимум)",d.stressMax,0,"input","number"),
+  diff:field("Сложность",d.diff,0,"input","number"),thr:field("Пороги (например 7/14)",d.thr,20),
+  attack:field("Атака",d.attack,300,"textarea"),exp:field("Опыты",d.exp,100),imm:field("Иммунитеты",d.imm,100)};
+ f.name[1].required=true;
+ f.thr[1].pattern="\\d+\\s*/\\s*\\d+";
+ const stats=Array.from({length:6},(_,i)=>["n","a","b","c"].map(k=>h("input",{value:d.stats?.[i]?.[k]??"",placeholder:k==="n"?"Название":"0",inputMode:k==="n"?"text":"decimal"})));
+ const box=h("div");
+ const ability=(a={})=>{
+  const el=h("fieldset",{},h("input",{value:a.title||"",placeholder:"Название способности"}),h("textarea",{value:a.text||"",placeholder:"Текст",rows:4}));
+  el.querySelectorAll("input,textarea").forEach(x=>x.style.width="100%");
+  el.append(btn("Убрать способность",()=>el.remove()));box.append(el);
+ };
+ (d.abilities||[{}]).forEach(ability);
+ const where=h("select",{},...folders.map(x=>h("option",{value:x.id,textContent:x.name})));where.value=folder;
+ const close=()=>{form.hidden=true;$("list").hidden=false;form.replaceChildren()};
+ form.replaceChildren(h("label",{},"Папка",where),...Object.values(f).map(x=>x[0]),
+  h("p",{textContent:"Характеристики"}),h("table",{},...stats.map(r=>h("tr",{},...r.map(i=>h("td",{},i))))),
+  h("p",{textContent:"Способности"}),box,btn("Добавить способность",()=>ability()),
+  row(h("button",{textContent:"Сохранить"}),btn("Отмена",close)));
+ form.onsubmit=e=>{
+  e.preventDefault();
+  const data={folder:where.value};
+  for(const k in f)data[k]=f[k][1].value.trim();
+  data.hpMax=Number(data.hpMax)||0;data.stressMax=Number(data.stressMax)||0;
+  data.hp=s?Math.min(s.hp,data.hpMax):data.hpMax;
+  data.stress=s?Math.min(s.stress,data.stressMax):0;
+  data.stats=stats.map(([n,a,b,c])=>({n:n.value,a:a.value,b:b.value,c:c.value}));
+  data.abilities=[...box.children].map(el=>({title:el.children[0].value,text:el.children[1].value}));
+  (s?F.updateDoc(ref("sheets",s.id),data):F.addDoc(col("sheets"),data)).catch(fail);
+  open.add(data.folder);close();render();
+ };
+ $("list").hidden=true;form.hidden=false;scrollTo(0,0);
+}
+$("login").onclick=()=>A.signInWithPopup(auth,new A.GoogleAuthProvider()).catch(fail);
+$("addFolder").onclick=()=>{const name=prompt("Название папки")?.trim();if(name)F.addDoc(col("folders"),{name}).catch(fail)};
+A.onAuthStateChanged(auth,user=>{
+ stop.forEach(x=>x());uid=user?.uid;
+ $("login").hidden=!!user;$("addFolder").hidden=!user;$("status").textContent="";
+ if(!user){$("list").replaceChildren();return}
+ const list=snap=>snap.docs.map(d=>({...d.data(),id:d.id}));
+ stop=[F.onSnapshot(col("folders"),s=>{folders=list(s);render()},fail),
+  F.onSnapshot(col("sheets"),{includeMetadataChanges:true},s=>{sheets=list(s);
+   $("status").textContent=s.metadata.hasPendingWrites?"Ждёт отправки":s.metadata.fromCache?"Из памяти устройства":"Синхронизировано";render()},fail)];
+});
+if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
